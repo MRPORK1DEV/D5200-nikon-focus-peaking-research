@@ -1,0 +1,4 @@
+# Offline static analysis, A32 model tests and payload generators
+capstone>=5.0.7,<6
+# Payload generators import keystone; install it if you intend to regenerate payloads:
+# keystone-engine

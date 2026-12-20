@@ -1,98 +1,98 @@
-# Nikon D5200 机身 LCD 峰值对焦研究
+# Nikon D5200 Body-LCD Focus Peaking Research
 
-**一项尚未完成、只修改 RAM 的探索：尝试在 Nikon D5200 的机身 LCD 上为手动镜头提供峰值对焦提示。**
+**An unfinished, RAM-only experiment toward a focus-peaking overlay for manual lenses on the Nikon D5200 body LCD.**
 
-[English](README.md) · [开放问题](01_overview/OPEN_QUESTIONS.zh-CN.md) · [安全边界](SAFETY.md) · [脱敏说明](REDACTION_NOTES.md)
+[简体中文](README.zh-CN.md) · [Open questions](01_overview/OPEN_QUESTIONS.md) · [Safety](SAFETY.md) · [Redaction notes](REDACTION_NOTES.md)
 
-> **请先看现状**
+> **Current status — read this first**
 >
-> - 最后一版在真机上测试过的构建是 **0.13.7**。它的三个对照臂都达到了 180/180 次计数操作，但每个臂第一次打开机身实时取景（LV）时画面都冻结了；关闭 LV 再打开可以恢复。冻结根因尚未确定。
-> - **0.13.9** 增加了虚表前导字检查、保守的原厂对象状态门，以及 N/P/S 对照。它**尚未在相机上测试**。234 项主机侧检查和 A32 软件模型通过，不代表真机稳定。
-> - 本仓库没有成品峰值对焦功能，也没有确认帧率、占空比、耗时数字或“冻结已修复”。
+> - The last version tested on a physical D5200 is **0.13.7**. Its three controlled arms each reached 180/180 counted operations, but the first body Live View (LV) open in each arm froze the display. Turning LV off and on restored it. No root cause has been established.
+> - **0.13.9** adds a vtable-prefix check, a conservative original-object state gate, and N/P/S controls. It has **not** been tested on a camera. Its 234 host-side checks and A32 software model do **not** establish camera stability.
+> - Nothing here is a finished focus-peaking implementation, and no frame rate, duty cycle, timing figure or "freeze fixed" claim is confirmed.
 
-## 这是什么
+## What this is
 
-目标是一个**机身侧**的叠加层：手机或电脑只负责前期准备，随后拔掉 USB。相机自己扫描实时取景缓冲，并在机身 LCD 上标出对焦边缘。写入只落在白名单 RAM 区域，本项目不写 Flash。
+The goal is a *camera-side* overlay: use a phone or computer only to prepare the camera, then disconnect USB. The camera should scan its own Live View buffer and mark focus edges on its body LCD while the camera remains untethered. Writes are restricted to a whitelisted RAM region; this project does not write Flash.
 
-Android 研究应用叫 **GT8 Monitor**（包名 `com.gt8.monitor`），承担准备、注入、控制和日志记录。手机端 GPU 峰值是另一个课题，不在这个仓库中。版本号和包名沿用原构建，因为源码、APK 和验证记录都与它们绑定。
+The Android research app is called **GT8 Monitor** (package `com.gt8.monitor`). It is the setup, injection, control and logging surface; phone-side GPU peaking is a separate subject and is not part of this repository. Version and package names are retained because the source, APK and verification records are tied to them.
 
-研究已经收敛到几个具体问题：显示缓冲的所有权、实时取景状态交接、指令缓存可见性，以及原厂 OSD 路径。仓库公开，是希望这些问题能被接触过 D5200 或 EXPEED 3 显示链路的人看到。负面结果和纠错同样是研究记录的一部分。
+The work has reached the point where the remaining questions are specific: display-buffer ownership, Live View state handoff, instruction-cache visibility, and the original OSD path. The repository is public so those questions can reach people who have seen the D5200 or EXPEED 3 display pipeline before. Negative results and corrections are part of the record.
 
-## 已经观察到什么
+## What has been observed
 
-- 一个实时取景图像描述符按 **640×426、stride 1280** 被验证过。对 U/V 字节的写入可以在**机身 LCD** 上看到标记；缓冲基址会随会话变化。几何参数依赖描述符和会话，不是固定绝对地址。
-- 较早的 0.13.6 留下了两张机身 LCD 照片，画面中有红色标记。它们只能证明方法能到达 LCD，不能说明时序、帧率或完整轮廓。
-- 0.13.7 的实机测试把工作拆成三个匹配的对照臂，避免把“扫描”和“色度写入”混在一起：
-  - **A**：扫描 16 行（1,232 对 Y 样本），不写任何图像字节。
-  - **B**：不扫描；写 16 个固定 8×3 色度块，并且每次写入都必须回读。
-  - **C**：A 的扫描加 B 的固定写入。
-- 三个臂第一次打开机身 LV 时都冻结了；关闭再开 LV 可以恢复。期间没有重新注入，也没有重启相机。日志记录每臂 180 次开始、180 次完成，但没有冻结瞬间的 RAM、物理 LV 开关时间戳或总线测量。共享钩子和 LV 状态转换仍是候选方向，测试没有把 DMA、缓存、调度或某一条指令单独隔离出来。
-- 静态分析已经追踪到克隆对象的虚表槽 28（`0x502280D9`）、原厂状态 getter 及其四字节状态数组、一条以 10 字节矩形记录驱动的逐行字节填充路径，以及一条 PL330 兼容 DMA 命令流的启动链。除非明确标注，这些都属于静态观察。
+- A Live View image descriptor has been exercised at **640×426 with stride 1280**. Writes into the U/V bytes produced visible marks on the **body LCD**; the buffer base address changes between sessions. The geometry is descriptor- and session-dependent, not a fixed absolute address.
+- Earlier work (0.13.6) yielded two still photos of the camera LCD with red marks. They are evidence that the method can reach the LCD; they are not timing, frame-rate or complete-contour evidence.
+- The 0.13.7 hardware test split the work into three matched arms so that scanning and fixed chroma writes were not inseparable:
+  - **A** — scan 16 rows (1,232 Y-sample pairs) and write no image bytes.
+  - **B** — no scan; write 16 fixed 8×3 chroma blocks, with mandatory read-back.
+  - **C** — A's scan plus B's fixed writes.
+- In all three arms the first body LV open froze; toggling LV off and on recovered it. There was no re-injection and no reboot. Logs show 180 started / 180 completed per arm, but freeze-time RAM, physical LV-switch timestamps and bus measurements do not exist. The shared hook and the surrounding Live View transition remain candidates; the test does not isolate DMA, cache, scheduling or a particular instruction.
+- Static analysis has followed the cloned object's vtable slot 28 (`0x502280D9`), the original state getter and its four-byte state array, a 10-byte rectangle record consumed by a per-row byte-fill routine, and a PL330-compatible DMA command-stream launch path. These are static observations unless explicitly marked otherwise.
 
-## 当前研究版本：0.13.9
+## Current research build: 0.13.9
 
-0.13.9 是围绕冻结问题的诊断修订，不是已完成的峰值对焦功能。
+0.13.9 is a diagnostic revision for the freeze question, not a completed peaking overlay.
 
-- A32 载荷为 **1,016 字节**，加载到 `0x10144000`，共 **254 条指令**；原虚表的 8 个负偏移字节保留在克隆虚表之前。
-- 原厂对象状态门读取保护字（`0x10120540` 的 bit 0）、受范围限制的索引，以及原厂状态数组中的一个字节（`0x103AA0B0..0x103AA0B3`）。对象未初始化、索引越界或状态未就绪时，跳过图像工作并尾调原函数；不会调用 lazy getter。
-- 新增对照：**N**（原厂）、**P**（纯尾跳：只读模式、保存现场、尾调原函数，不访问图像，不记录工作计数）、**S**（计数 STOP，不访问图像）。公开测试顺序是 N/P/S；如果这些对照正常，才轮到 A/B/C。出现异常就停止；不要用重新注入掩盖第一次结果。
-- 每次试验最多 180 轮，每臂累计最多 360 轮，各臂独立计数。全局像素回读锁止保留，App 不提供清除。
-- 前导字、状态门和遥测一起进入这个版本。将来若行为改善，不能单独归因于其中一项。
-- **检查**：7 组主机检查共 234 项（其中 65 项对照检查，见验证记录），另有一个 A32 软件模型。模型只验证整数运算、控制流和有界访存；不模拟真实缓存、DMA、RTOS、中断或 LCD。APK 使用本地生成的测试密钥签名。构建细节见[软件验证](05_software_validation/VALIDATION_README.md)。
+- A32 payload: **1,016 bytes**, loaded at `0x10144000`, with **254 instructions**; the original vtable's eight negative-offset bytes are preserved before the cloned vtable.
+- The original-object state gate reads a guard word (`0x10120540`, bit 0), a bounded index, and one byte from the original state array (`0x103AA0B0..0x103AA0B3`). If the object is not initialized, the index is out of range, or the state is not ready, image work is skipped and the original function is tail-called. It does not call the lazy getter.
+- New control modes: **N** (native/original), **P** (pure tail jump; mode read, stack frame, original tail, no image access and no work counters), and **S** (counted STOP; no image access). N/P/S is the public test sequence; A/B/C are not to be run unless those controls are clean. Stop at the first anomaly; do not re-inject to obtain a second answer.
+- Each trial is capped at 180 operations and each arm at 360 cumulative operations, with independent records. The global pixel read-back latch is retained and is not cleared by the app.
+- The prefix, gate and telemetry are one revision. If behaviour changes later, the change cannot be attributed to just one of them.
+- **Tests:** 7 host-test groups with 234 counted checks (including 65 control checks per the verification record), plus an A32 software model. The model validates integer arithmetic, control flow and bounded memory operations; it does not model real caches, DMA, an RTOS, interrupts or the LCD. The APK is signed with a locally generated test key. Build details are in [software validation](05_software_validation/VALIDATION_README.md).
 
-另见 [0.13.9 修订说明](04_static/reports/REVISION_NOTES_0139.md) 和 [0.13.9 上机 SOP](01_overview/diagnostic_SOP_0139.md)。
+See [0.13.9 revision notes](04_static/reports/REVISION_NOTES_0139.md) and the [0.13.9 bench SOP](01_overview/diagnostic_SOP_0139.md).
 
-<img src="02_hardware/photos/lcd_marks_01.jpg" alt="Nikon D5200 机身 LCD 上的诊断标记" width="560">
+<img src="02_hardware/photos/lcd_marks_01.jpg" alt="Nikon D5200 body LCD showing diagnostic marks" width="560">
 
-*0.13.6 的机身 LCD 照片之一。红线可见，大红框是相机原厂界面。静态照片不能说明闪烁、帧率或占空比。公开副本已去掉全部 JPEG 元数据。*
+*One of the 0.13.6 LCD photos. Red marks are visible, as is the camera's own rectangular frame. A still image cannot show flicker, frame rate or duty cycle. The public copy has had all JPEG metadata removed.*
 
-## 版本与证据
+## Versions and evidence
 
-| 版本 | 内容 | 实机证据 |
+| Version | What it is | Camera evidence |
 |---|---|---|
-| 0.13.6 | 早期机身 LCD 照片 | 两张静态照片；未绑定 run ID，不是 0.13.9 的结果 |
-| 0.13.7 / 53 | 上机源码、880 字节载荷、测试日志 | 三臂测试；首次 LV 冻结；每臂达到 180/180 次计数操作 |
-| 0.13.8 / 54 | 每臂独立预算和控制软件检查 | 没有新的实机验证；只有后端模型与 A32 测试 |
-| 0.13.9 / 55 | 源码、1,016 字节载荷、可选 APK、234 项主机检查 | **尚未上机** |
+| 0.13.6 | Earlier LCD photos | Two still photos; not bound to a run ID and not a 0.13.9 result |
+| 0.13.7 / 53 | Source on the camera, 880-byte payload, test logs | Three arms; first-LV freeze observed; each arm reached 180/180 counted operations |
+| 0.13.8 / 54 | Per-arm budget and control-software checks | No new camera validation; backend model and A32 tests only |
+| 0.13.9 / 55 | Source, 1,016-byte payload, optional APK, 234 host checks | **Not tested on a camera** |
 
-完整对照见[版本与证据](01_overview/VERSIONS_AND_EVIDENCE.md)。0.13.7 的操作过程与脱敏日志见[实机过程](02_hardware/REPRO_AND_PROVENANCE.md)。
+The full comparison is in [versions and evidence](01_overview/VERSIONS_AND_EVIDENCE.md). The 0.13.7 bench record and sanitized logs are in [hardware test](02_hardware/REPRO_AND_PROVENANCE.md).
 
-## 还缺什么
+## What is still missing
 
-缓冲所有权与生命周期、`CDPCNLCDCtrl` 槽 28 附近的有效访问窗口、可信的指令缓存维护、OSD 位图的真实基址/stride/刷新路径、任务创建 ABI，以及可信的 LV 帧/会话身份都还没有解决。[08_missing_evidence.md](08_missing_evidence.md) 列出了这些缺口。已经撤回或尚未证实的 OSD、后台任务方案保留在[07_optional_architecture](07_optional_architecture)，作为候选假设，不是现有能力。
+Buffer ownership and lifetime, the access window around `CDPCNLCDCtrl` slot 28, reliable instruction-cache maintenance, the actual OSD bitmap base/stride/refresh path, a task-creation ABI, and a trustworthy Live View frame/session identity are all unresolved. [08_missing_evidence.md](08_missing_evidence.md) lists these gaps in more detail. The withdrawn or unvalidated OSD and background-task directions are retained in [07_optional_architecture](07_optional_architecture) as hypotheses, not as capabilities.
 
-## 仓库结构
+## Repository map
 
-| 路径 | 内容 |
+| Path | Contents |
 |---|---|
-| [01_overview](01_overview) | 开放问题、0.13.9 上机 SOP、版本与证据表 |
-| [02_hardware](02_hardware) | 机身 LCD 照片和脱敏的 0.13.7 报告/会话日志 |
-| [03_source/gt8_0137](03_source/gt8_0137) | 0.13.7 Android 源码、主机测试和构建入口 |
-| [03_source/gt8_0139](03_source/gt8_0139) | 0.13.9 Android 源码、主机测试、生成器与构建入口 |
-| [04_static](04_static) | 有界 ROM 片段、离线分析脚本和报告 |
-| [05_software_validation](05_software_validation) | 主机测试日志、验证记录、0.13.8 预算检查 |
-| [06_optional_apk](06_optional_apk) | 可选的 0.13.9 测试签名诊断 APK |
-| [07_optional_architecture](07_optional_architecture) | 分片扫描、坐标缓存重绘和机身放大研究笔记 |
-| [08_missing_evidence.md](08_missing_evidence.md) | 明确的未完成证据清单 |
+| [01_overview](01_overview) | Open questions, 0.13.9 bench SOP, version/evidence table |
+| [02_hardware](02_hardware) | LCD photos and sanitized 0.13.7 report/session logs |
+| [03_source/gt8_0137](03_source/gt8_0137) | 0.13.7 Android source, host tests and build entry |
+| [03_source/gt8_0139](03_source/gt8_0139) | 0.13.9 Android source, host tests, generators and build entry |
+| [04_static](04_static) | Bounded ROM slices, offline analysis scripts and reports |
+| [05_software_validation](05_software_validation) | Host-test logs, verification records and the 0.13.8 budget check |
+| [06_optional_apk](06_optional_apk) | Optional test-signed 0.13.9 diagnostic APK |
+| [07_optional_architecture](07_optional_architecture) | Slice-scanning, cached-replay and body-zoom study notes |
+| [08_missing_evidence.md](08_missing_evidence.md) | Explicit list of unresolved evidence |
 
-[04_static/reports](04_static/reports) 和 [07_optional_architecture](07_optional_architecture) 的深入分析保留中文，作为主要实验记录。英文入口是 [README.md](README.md) 和 [开放问题](01_overview/OPEN_QUESTIONS.md)；0.13.9 修订说明与主要源码/构建说明为英文。
+The deep dives in [04_static/reports](04_static/reports) and [07_optional_architecture](07_optional_architecture) are primary lab notes and remain in Chinese. The English README and [open questions](01_overview/OPEN_QUESTIONS.md) are the collaboration entry points; the 0.13.9 revision notes and most source/build notes are in English.
 
-## 运行检查
+## Running the checks
 
-主机测试需要 Python 3.10+、`capstone` Python 包（以 5.0.7 测试）和 JDK 21，不会打开相机。
+The host suite needs Python 3.10+, the `capstone` Python package (tested with 5.0.7), and JDK 21. It never opens a camera.
 
 ```bash
 pip install "capstone>=5.0.7,<6"
 python 03_source/gt8_0139/tests/run_host_tests.py --jdk <JDK-21-directory> --work .build/host-0139
 ```
 
-0.13.9 原始基线记录了 7 组共 234 项主机检查。命令会打印 PASS 行；这是主机侧约束检查，不是硬件验收。较早的源码快照：
+The original 0.13.9 baseline recorded 234 counted host checks in seven groups. The command prints the PASS lines; it is a host-side constraint check, not a hardware acceptance test. For the earlier source snapshot:
 
 ```bash
 python 03_source/gt8_0137/tests/run_host_tests.py --jdk <JDK-21-directory> --work .build/host-0137
 ```
 
-构建脚本需要 Android API 35 的 `android.jar`、Android Build Tools（`aapt2`、`zipalign`、`lib/d8.jar` 和 `lib/apksigner.jar`）以及 JDK 17/21。按本机路径调整：
+The build script needs Android API 35 `android.jar`, Android Build Tools (`aapt2`, `zipalign`, `lib/d8.jar` and `lib/apksigner.jar`) and JDK 17/21. Change paths as needed:
 
 ```bash
 python 03_source/gt8_0139/build.py \
@@ -102,11 +102,11 @@ python 03_source/gt8_0139/build.py \
   --output build/GT8-Monitor-0.13.9.apk
 ```
 
-仓库不包含签名私钥。缺少原密钥时，构建会生成或使用本地测试密钥，因此新 APK 不能直接覆盖升级已发布的测试签名 APK。关于 `javac` 与 Android jar 的 ZipFS 关闭异常的说明保留在[软件验证](05_software_validation/VALIDATION_README.md)。
+The repository contains no private signing key. A build without the original key generates or uses a local test key and will not be upgrade-compatible with the published test-signed APK. The build log note about `javac` and the Android jar ZipFS close is retained in [software validation](05_software_validation/VALIDATION_README.md).
 
-## 复现静态分析
+## Reproducing the static analysis
 
-仓库**不包含**完整 Nikon 固件。运行离线脚本前，需要自备精确的 D5200 V1.02 模块 `b970102.bin`（22,661,386 字节，SHA-256 `de5fc2c02a0286d8c1565270617c2a698e8a6b6ca77586f5ea64c669908aab83`）。脚本会先校验该哈希。[firmware_slices](04_static/firmware_slices) 中只保留了便于定位的有界片段。
+The full Nikon firmware is **not** included. To run the offline scripts you must supply the exact D5200 V1.02 module `b970102.bin` (22,661,386 bytes, SHA-256 `de5fc2c02a0286d8c1565270617c2a698e8a6b6ca77586f5ea64c669908aab83`). The scripts verify that hash before reading. Bounded excerpts for orientation are in [firmware_slices](04_static/firmware_slices).
 
 ```bash
 python 04_static/state_gate/reproduce_f1_f3.py --firmware /path/to/b970102.bin
@@ -114,32 +114,31 @@ python 04_static/osd_dma/reproduce.py --firmware /path/to/b970102.bin
 python 04_static/gdi/gdi_trace.py --firmware /path/to/b970102.bin
 ```
 
-每个脚本会在自己所在目录重新生成证据，均不连接相机。先阅读 [04_static/REPRODUCE.md](04_static/REPRODUCE.md) 中关于 Thumb/ARM 和有界片段的说明。
+Each script regenerates evidence in its own directory. None connects to a camera. Read [04_static/REPRODUCE.md](04_static/REPRODUCE.md) and the warnings about Thumb/ARM and bounded snippets first.
 
-## 如何参与
+## How to help
 
-如果你了解这台相机、这一代 EXPEED 显示硬件、Nikon PTP 状态，或者愿意复现实验，建议从详细的[开放问题](01_overview/OPEN_QUESTIONS.zh-CN.md)开始。简版：
+If you know this camera, this generation of EXPEED display hardware, Nikon PTP state, or just want to reproduce the experiment, the detailed [open questions](01_overview/OPEN_QUESTIONS.md) are the best place to start. The short version:
 
-1. 结束 PTP 远程会话后，第一次打开机身 LV 需要怎样的状态交接？
-2. 实时取景显示缓冲的获取/提交/释放边界在哪里？CPU 写入者如何确认自己处在有效窗口？
-3. D5200/EXPEED 3 是否有已知的、把代码写入 RAM 后保持指令缓存一致的方法？
-4. 原厂 OSD 矩形路径实际传入的对象、base 和 stride 是什么？何时可以合法调用？
-5. `0x1014xxxx` 中哪一段 RAM 不会被 LV 初始化、堆复用或显示设置覆盖？
-6. 这套固件是否存在可靠的 LV 会话代次、帧完成事件或单调时钟？
+1. What is the required handoff between ending a PTP remote session and the first body Live View open?
+2. Where are the acquire/commit/release boundaries for the Live View display buffer, and how can a CPU writer know it has a valid window?
+3. Is there a known D5200/EXPEED 3 cache-maintenance sequence for code written to RAM?
+4. What are the actual object, base and stride passed through the original OSD rectangle path, and when is it legal to call?
+5. Which RAM region (`0x1014xxxx`) is safe from Live View initialization, heap reuse and display setup?
+6. Is there a reliable Live View session generation, frame-completion event or monotonic clock on this firmware?
 
-有用的回复会注明机型和固件、证据是静态字节还是真机测量、精确的符号或地址，以及结论的边界。如果本仓库某条判断是错的，具体反例比赞同更有价值。不需要安装 APK 才能提供帮助。
+A useful answer states the model and firmware, whether the evidence is static or measured on hardware, the exact symbol or address, and its limits. If one of the claims in this repository is wrong, a specific correction is more valuable than agreement. There is no need to install the APK to help.
 
-## 安全与范围
+## Safety and scope
 
-这不是 Nikon 官方功能。实验通过逆向钩子把可执行代码和数据写入运行中的相机 RAM，已经在真机上造成实时取景冻结。请使用可以承受损坏的测试机身，阅读 [SAFETY.md](SAFETY.md)，并遵守 [0.13.9 SOP](01_overview/diagnostic_SOP_0139.md)。不要把地址套用到其他固件或机型。只修改 RAM，禁止写 Flash。
+This is not a Nikon-supported feature. The experiment writes executable code and data into a running camera's RAM through a reverse-engineered hook. It has frozen Live View on a physical D5200. Use a test camera you can afford to lose, read [SAFETY.md](SAFETY.md), and follow the [0.13.9 SOP](01_overview/diagnostic_SOP_0139.md). Do not port these addresses to another firmware or model. Only RAM is modified; Flash must not be written.
 
-## 隐私与发布卫生
+## Privacy and release hygiene
 
-这份公开副本去掉了工作机路径、内部审查/工作流引用、设备标签、USB 总线位置，以及原包的来源映射清单。日志保留技术复核所需的协议值、RAM 地址、顺序和时间。两张 JPEG 已去掉全部非像素元数据（包括 EXIF、XMP、MPF 和原来的嵌入色彩配置）；解码后的 RGB 样本不变，因此颜色显示可能略有差异。APK 和 Java 应用源码保持验证构建的字节不变，只对构建/测试入口做了便携性调整。细节见 [REDACTION_NOTES.md](REDACTION_NOTES.md)。
+This public copy removes workstation paths, private review/workflow references, device labels, USB bus locations and the original archive's lineage manifest. Logs retain the protocol values, RAM addresses, ordering and timestamps needed for technical review. Both JPEGs were re-exported without any non-pixel metadata (including EXIF, XMP, MPF and the old embedded color profile); decoded RGB samples are unchanged, so colors may render slightly differently. The APK and Java application sources are preserved from the verified builds; only build/test entry points received portability fixes. Details are in [REDACTION_NOTES.md](REDACTION_NOTES.md).
 
-仓库不包含完整 Nikon 固件、签名私钥、构建缓存或原始手机日志。第三方署名保留在源码目录中。
+No full Nikon firmware, private signing key, build cache or original phone logs are included. Third-party attribution is retained in the source folders.
 
-## 许可
+## Licensing
 
-本快照尚未选定开源许可证。当前声明见 [LICENSE.md](LICENSE.md)；其中也列出第三方组件和固件权利说明。如需复用，请先阅读该文件。
-
+No open-source license has been selected for this snapshot yet. See [LICENSE.md](LICENSE.md) for the current terms and the separate third-party and firmware notices. If you intend to reuse the material, read that file first.
